@@ -1,0 +1,730 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Reporte de Riesgo de Portafolio</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand mono">invlens</div>
+    <div class="topbar-actions">
+      <button id="theme-toggle" class="icon-btn" type="button" aria-label="Cambiar tema" title="Cambiar tema"><span class="theme-icon">&#127769;</span></button>
+      <button id="update-btn" class="btn-update" type="button">
+        <span class="spinner" aria-hidden="true"></span>
+        <span class="btn-label">Actualizar an&aacute;lisis</span>
+      </button>
+    </div>
+  </header>
+  <div id="update-status" class="update-status" hidden></div>
+
+  <div id="challenge-modal" class="modal-overlay" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="challenge-title">
+      <h3 id="challenge-title">Verificaci&oacute;n</h3>
+      <p class="modal-sub">Ingresa el challenge para actualizar el an&aacute;lisis.</p>
+      <input id="challenge-input" type="password" inputmode="text" autocomplete="off"
+             autocapitalize="off" spellcheck="false" placeholder="Challenge" aria-label="Challenge" />
+      <p id="challenge-error" class="modal-error" hidden></p>
+      <div class="modal-actions">
+        <button id="challenge-cancel" class="btn-ghost" type="button">Cancelar</button>
+        <button id="challenge-submit" class="btn-update" type="button"><span class="btn-label">Verificar</span></button>
+      </div>
+    </div>
+  </div>
+
+  <div class="page" id="app">
+    <p class="mono" style="color:var(--text-dim);font-size:12px;">Cargando portafolio&hellip;</p>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/js-yaml@4.1.0/dist/js-yaml.min.js"></script>
+  <script>
+  (function(){
+    const app = document.getElementById('app');
+
+    const fmtUSD = (n) => new Intl.NumberFormat('en-US', { style:'currency', currency:'USD', maximumFractionDigits:0 }).format(n);
+    const fmtPct = (n, decimals=1) => `${n>0?'+':''}${n.toFixed(decimals)}%`;
+    const clamp = (n, lo, hi) => Math.min(hi, Math.max(lo, n));
+
+    // Escapa texto que viene del YAML (portfolio/market) antes de meterlo en innerHTML.
+    // El market-data lo genera el LLM: un '<' o comillas en un summary/rationale
+    // romperían el layout o inyectarían markup. Todo campo string interpolado pasa por acá.
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => (
+      { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]
+    ));
+    // Restringe un valor a un set permitido antes de usarlo como clase CSS.
+    // Evita que un valor inesperado del LLM se filtre a un atributo class.
+    const oneOf = (v, allowed, fallback) => allowed.includes(v) ? v : fallback;
+    const DOT = (v) => oneOf(v, ['green','amber','red'], 'amber');
+    // Estado textual por color: además del color, mostramos una etiqueta para
+    // que sea legible sin depender del color (daltonismo) y para lectores de pantalla.
+    const DOT_STATE = { green:'Bueno', amber:'Medio', red:'D\u00e9bil' };
+    const dotSpan = (color, title) => {
+      const c = DOT(color);
+      const label = title || DOT_STATE[c];
+      return `<span class="dot ${c}" role="img" aria-label="${esc(label)}" title="${esc(label)}"></span>`;
+    };
+    const dotRow = (color, name) => {
+      const c = DOT(color);
+      return `<div class="score-card"><div class="score-line">${dotSpan(c)}<span class="score-name">${name}</span><span class="state-tag ${c}">${DOT_STATE[c]}</span></div></div>`;
+    };
+
+    // ---------- Tema claro / oscuro ----------
+    const root = document.documentElement;
+    const themeIcon = document.querySelector('.theme-icon');
+    function applyTheme(t){
+      root.setAttribute('data-theme', t);
+      if(themeIcon) themeIcon.textContent = t === 'light' ? '☀️' : '🌙';
+    }
+    applyTheme(localStorage.getItem('invlens-theme') || 'dark');
+    document.getElementById('theme-toggle').addEventListener('click', () => {
+      const next = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      localStorage.setItem('invlens-theme', next);
+      applyTheme(next);
+    });
+
+    // ---------- Estado del boton actualizar ----------
+    const updateBtn = document.getElementById('update-btn');
+    const statusEl = document.getElementById('update-status');
+    function setStatus(msg, kind){
+      if(!msg){ statusEl.hidden = true; statusEl.textContent = ''; statusEl.className = 'update-status'; return; }
+      statusEl.hidden = false;
+      statusEl.textContent = msg;
+      statusEl.className = 'update-status' + (kind ? ' ' + kind : '');
+    }
+    // ---------- Challenge modal ----------
+    // Si el backend exige challenge (challenge_required en /api/data), al pulsar
+    // "Actualizar" se abre este modal; el valor viaja en el header X-Update-Challenge.
+    let challengeRequired = false;
+    const modal = document.getElementById('challenge-modal');
+    const challengeInput = document.getElementById('challenge-input');
+    const challengeError = document.getElementById('challenge-error');
+
+    function showChallengeError(msg){ challengeError.textContent = msg; challengeError.hidden = !msg; }
+    function openChallenge(){
+      showChallengeError('');
+      challengeInput.value = '';
+      modal.hidden = false;
+      challengeInput.focus();
+    }
+    function closeChallenge(){ modal.hidden = true; }
+    function submitChallenge(){
+      const val = challengeInput.value.trim();
+      if(!val){ showChallengeError('Ingresa el challenge.'); return; }
+      closeChallenge();
+      runUpdate(val);
+    }
+
+    challengeInput.addEventListener('keydown', (e) => {
+      if(e.key === 'Enter'){ e.preventDefault(); submitChallenge(); }
+      else if(e.key === 'Escape'){ e.preventDefault(); closeChallenge(); }
+    });
+    document.getElementById('challenge-submit').addEventListener('click', submitChallenge);
+    document.getElementById('challenge-cancel').addEventListener('click', closeChallenge);
+    modal.addEventListener('click', (e) => { if(e.target === modal) closeChallenge(); });
+
+    updateBtn.addEventListener('click', () => {
+      if(challengeRequired) openChallenge();
+      else runUpdate('');
+    });
+
+    async function runUpdate(challenge){
+      updateBtn.classList.add('loading');
+      updateBtn.disabled = true;
+      setStatus('Buscando precios y regenerando el análisis con Claude… (puede tardar 1-2 min)', 'busy');
+      try{
+        const res = await fetch('/api/update', {
+          method: 'POST',
+          headers: challenge ? { 'X-Update-Challenge': challenge } : {},
+        });
+        const payload = await res.json();
+        if(res.status === 401){
+          setStatus(null);
+          openChallenge();
+          showChallengeError(payload.error || 'Challenge incorrecto.');
+          return;
+        }
+        if(!res.ok || !payload.ok) throw new Error(payload.error || ('Error ' + res.status));
+        render(jsyaml.load(payload.data.portfolio), jsyaml.load(payload.data.market));
+        setStatus('Análisis actualizado' + (payload.data.generated_at ? ' (' + payload.data.generated_at + ')' : '') + '.', 'ok');
+      }catch(err){
+        setStatus('No se pudo actualizar: ' + err.message, 'err');
+      }finally{
+        updateBtn.classList.remove('loading');
+        updateBtn.disabled = false;
+      }
+    }
+
+    // ---------- Carga inicial ----------
+    async function loadData(){
+      const res = await fetch('/api/data');
+      if(!res.ok) throw new Error('No se pudo leer /api/data (' + res.status + ')');
+      const data = await res.json();
+      challengeRequired = !!data.challenge_required;
+      if(data.error) throw new Error(data.error);
+      const marketData = jsyaml.load(data.market);
+      if(!marketData || !marketData.assets){
+        throw new Error('Aún no hay análisis. Pulsa "Actualizar análisis" para generarlo.');
+      }
+      render(jsyaml.load(data.portfolio), marketData);
+    }
+
+    function showLoadError(err){
+      app.innerHTML = `
+        <div class="error-box">
+          <strong>No se pudo cargar el portafolio.</strong><br/><br/>
+          ${esc(err.message)}<br/><br/>
+          Levanta la app con <code>python3 scripts/serve.py</code> (desde la ra&iacute;z del
+          proyecto) y abre <code>http://localhost:8000</code>.
+        </div>`;
+    }
+
+    // ---------- Render (reinvocable) ----------
+    function render(portfolioRaw, marketData){
+
+    // --- Merge posiciones (portfolio.yaml) con datos de mercado (market-data.yaml) ---
+    const fxClpUsd = marketData.fx?.clp_usd ?? 1;
+    const missing = [];
+
+    const positions = portfolioRaw.assets.map(pos => {
+      const info = marketData.assets?.[pos.symbol];
+      if(!info){ missing.push(pos.symbol); return null; }
+      const priceUsd = info.currency === 'CLP' ? info.price * fxClpUsd : info.price;
+      const amountUsd = pos.shares * priceUsd;
+      return { ...pos, ...info, amountUsd };
+    }).filter(Boolean);
+
+    const totalUsd = positions.reduce((s,p) => s + p.amountUsd, 0);
+    positions.forEach(p => { p.weight = p.amountUsd / totalUsd; });
+
+    // --- KPIs ---
+    const betaPonderado = positions.reduce((s,p) => s + p.weight * (p.beta ?? 0), 0);
+    const pctDefensivo = positions.filter(p=>p.defensive).reduce((s,p)=>s+p.weight,0) * 100;
+    const pctNucleo = positions.filter(p=>p.core_index).reduce((s,p)=>s+p.weight,0) * 100;
+    const pctVolatil = positions.filter(p=>p.volatility_tag==='high').reduce((s,p)=>s+p.weight,0) * 100;
+
+    // --- Solapamiento entre símbolos (drivers compartidos) ---
+    // Se calcula acá (no solo para mostrar): alimenta el factor de correlación del riesgo.
+    const posBySymbol = Object.fromEntries(positions.map(p => [p.symbol, p]));
+    const overlaps = (marketData.overlaps || [])
+      .map(o => {
+        const present = (o.tickers || []).filter(t => posBySymbol[t]);
+        const weight = present.reduce((s,t) => s + (posBySymbol[t].weight || 0), 0);
+        return { ...o, present, weight };
+      })
+      .filter(o => o.present.length >= 2)
+      .sort((a,b) => b.weight - a.weight);
+
+    // --- Indice de riesgo (0-100): heurística auditable, NO un modelo financiero riguroso ---
+    // Suma ponderada de 5 sub-scores normalizados a 0-100 (más alto = más riesgo),
+    // menos un crédito por activos defensivos. Sin constantes mágicas: los pesos suman 1.
+    const N = positions.length;
+
+    // 1. Concentración por activo — HHI normalizado (0 = pesos iguales, 100 = un solo activo)
+    const assetHHI = positions.reduce((s,p) => s + p.weight*p.weight, 0);
+    const minAssetHHI = N > 0 ? 1/N : 1;
+    const sConcentration = N > 1 ? clamp((assetHHI - minAssetHHI)/(1 - minAssetHHI)*100, 0, 100) : 100;
+
+    // 2. Concentración geográfica — HHI por país (cripto = bucket propio), normalizado
+    const geoBuckets = {};
+    positions.forEach(p => {
+      const key = p.country ?? 'CRYPTO';
+      geoBuckets[key] = (geoBuckets[key] ?? 0) + p.weight;
+    });
+    const geoN = Object.keys(geoBuckets).length;
+    const geoHHI = Object.values(geoBuckets).reduce((s,w) => s + w*w, 0);
+    const minGeoHHI = geoN > 0 ? 1/geoN : 1;
+    const sGeo = geoN > 1 ? clamp((geoHHI - minGeoHHI)/(1 - minGeoHHI)*100, 0, 100) : 100;
+
+    // 3. Exposición a activos de alta volatilidad (% del portafolio)
+    const sVolatile = clamp(pctVolatil, 0, 100);
+
+    // 4. Riesgo de mercado por beta ponderado (beta 1.5 -> 100)
+    const sBeta = clamp(betaPonderado/1.5*100, 0, 100);
+
+    // 5. Correlación / drivers compartidos.
+    // Cada ticker se cuenta UNA vez con el factor de nivel más alto entre los grupos
+    // donde aparece (evita doble conteo que saturaría el score). Acotado a ≤100 porque
+    // Σ(peso) ≤ 1 y factor ≤ 1.
+    const levelFactor = { alto:1.0, medio:0.6, bajo:0.3 };
+    const tickerCorrFactor = {};
+    overlaps.forEach(o => {
+      const f = levelFactor[o.level] ?? 0.6;
+      o.present.forEach(t => { tickerCorrFactor[t] = Math.max(tickerCorrFactor[t] ?? 0, f); });
+    });
+    const corrRaw = Object.entries(tickerCorrFactor)
+      .reduce((s,[t,f]) => s + (posBySymbol[t]?.weight ?? 0)*f, 0);
+    const sCorrelation = clamp(corrRaw*100, 0, 100);
+
+    // Crédito por colchón defensivo (% del portafolio)
+    const defensiveCredit = clamp(pctDefensivo, 0, 100);
+
+    // Pesos (suman 1.0 en los factores de riesgo; el crédito defensivo resta)
+    const RISK_WEIGHTS = { concentration:0.20, geo:0.15, volatile:0.20, beta:0.20, correlation:0.25, defensive:0.20 };
+    const riskIndexRaw =
+        RISK_WEIGHTS.concentration * sConcentration
+      + RISK_WEIGHTS.geo          * sGeo
+      + RISK_WEIGHTS.volatile     * sVolatile
+      + RISK_WEIGHTS.beta         * sBeta
+      + RISK_WEIGHTS.correlation  * sCorrelation
+      - RISK_WEIGHTS.defensive    * defensiveCredit;
+    const riskIndex = clamp(riskIndexRaw, 0, 100);
+    const robustness = clamp(10 - riskIndex/10, 1, 10);
+
+    // Desglose para el panel auditable "¿Cómo se calcula?"
+    const riskFactors = [
+      { key:'concentration', label:'Concentraci&oacute;n por activo', score:sConcentration, weight:RISK_WEIGHTS.concentration, sign:1 },
+      { key:'correlation',   label:'Correlaci&oacute;n / drivers compartidos', score:sCorrelation, weight:RISK_WEIGHTS.correlation, sign:1 },
+      { key:'volatile',      label:'Exposici&oacute;n vol&aacute;til', score:sVolatile, weight:RISK_WEIGHTS.volatile, sign:1 },
+      { key:'beta',          label:'Riesgo de mercado (beta)', score:sBeta, weight:RISK_WEIGHTS.beta, sign:1 },
+      { key:'geo',           label:'Concentraci&oacute;n geogr&aacute;fica', score:sGeo, weight:RISK_WEIGHTS.geo, sign:1 },
+      { key:'defensive',     label:'Colch&oacute;n defensivo (cr&eacute;dito)', score:defensiveCredit, weight:RISK_WEIGHTS.defensive, sign:-1 },
+    ];
+
+    function zoneColor(value, lowMax, highMin){
+      return value < lowMax ? 'green' : value < highMin ? 'amber' : 'red';
+    }
+    const riskZone = zoneColor(riskIndex, 40, 70);
+
+    // ---------- Render ----------
+    const sections = [];
+
+    sections.push(`
+      <div class="header panel">
+        <div>
+          <div class="total-label">Valor total del portafolio</div>
+          <div class="total mono">${fmtUSD(totalUsd)}</div>
+        </div>
+        <div class="robustness">
+          <div class="score mono">${robustness.toFixed(1)}/10</div>
+          <div class="label">Score de robustez</div>
+        </div>
+      </div>
+    `);
+
+    sections.push('<div class="section-title">M&eacute;tricas</div>');
+    sections.push('<div class="report">');
+
+    // gauge
+    const gaugeColors = { green:'var(--green)', amber:'var(--amber)', red:'var(--red)' };
+    const r = 70, c = 2*Math.PI*r, frac = riskIndex/100;
+    sections.push(`
+      <div class="panel gauge-wrap">
+        <svg width="180" height="180" viewBox="0 0 180 180" role="img"
+             aria-label="&Iacute;ndice de riesgo ${riskIndex.toFixed(0)} de 100, zona ${riskZone === 'green' ? 'baja' : riskZone === 'amber' ? 'media' : 'alta'}">
+          <title>&Iacute;ndice de riesgo: ${riskIndex.toFixed(0)}/100 &mdash; concentraci&oacute;n ${sConcentration.toFixed(0)}, correlaci&oacute;n ${sCorrelation.toFixed(0)}, vol&aacute;til ${sVolatile.toFixed(0)}, beta ${sBeta.toFixed(0)}, geo ${sGeo.toFixed(0)}, defensivo &minus;${defensiveCredit.toFixed(0)}</title>
+          <circle cx="90" cy="90" r="${r}" fill="none" stroke="var(--panel-border)" stroke-width="14"/>
+          <circle cx="90" cy="90" r="${r}" fill="none" stroke="${gaugeColors[riskZone]}" stroke-width="14"
+            stroke-dasharray="${c}" stroke-dashoffset="${c*(1-frac)}"
+            stroke-linecap="round" transform="rotate(-90 90 90)"/>
+          <text x="90" y="96" text-anchor="middle" font-size="28" font-weight="700" fill="var(--text)" font-family="JetBrains Mono, monospace">${riskIndex.toFixed(0)}</text>
+        </svg>
+        <div class="gauge-caption">&Iacute;ndice de riesgo (0&ndash;100)</div>
+        <details class="risk-breakdown">
+          <summary>&iquest;C&oacute;mo se calcula?</summary>
+          <div class="rb-list">
+            ${riskFactors.map(f => {
+              const contrib = f.sign * f.weight * f.score;
+              return `
+              <div class="rb-row">
+                <div class="rb-top">
+                  <span class="rb-label">${f.label}</span>
+                  <span class="rb-contrib mono ${f.sign < 0 ? 'neg' : ''}">${f.sign < 0 ? '&minus;' : '+'}${Math.abs(contrib).toFixed(1)}</span>
+                </div>
+                <div class="rb-bar"><div class="rb-bar-fill ${f.sign < 0 ? 'neg' : ''}" style="width:${f.score.toFixed(0)}%"></div></div>
+                <div class="rb-meta mono">score ${f.score.toFixed(0)}/100 &times; peso ${(f.weight*100).toFixed(0)}%</div>
+              </div>`;
+            }).join('')}
+          </div>
+          <div class="rb-total">
+            <span>&Iacute;ndice de riesgo</span>
+            <span class="mono">${riskIndex.toFixed(0)}/100</span>
+          </div>
+          <p class="rb-foot">Suma ponderada de factores normalizados (0&ndash;100) menos el cr&eacute;dito por activos defensivos, acotada a 0&ndash;100. Heur&iacute;stica auditable, no un modelo financiero riguroso.</p>
+        </details>
+      </div>
+    `);
+
+    // projection chart — trayectoria mensual (Brownian bridge determinístico)
+    const proj = marketData.portfolio_projection;
+    const horizon = proj.horizon_months;
+    const series = [
+      { key:'bullish', label:'Alcista', pct:proj.bullish_pct, color:'var(--green)', vol:1.1 },
+      { key:'base', label:'Base', pct:proj.base_pct, color:'var(--accent)', vol:0.9 },
+      { key:'bearish', label:'Bajista', pct:proj.bearish_pct, color:'var(--red)', vol:1.45 },
+    ];
+
+    // PRNG determinístico (mulberry32): mismo gráfico en cada recarga
+    const mulberry32 = (a) => () => {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    // volatilidad mensual escalada por beta del portafolio
+    const betaFactor = clamp(betaPonderado, 0.5, 1.6);
+    series.forEach((s, i) => {
+      const rng = mulberry32(0x9e37 + i*1013);
+      const walk = [0];
+      for(let m=1; m<=horizon; m++) walk.push(walk[m-1] + (rng()*2 - 1));
+      const wT = walk[horizon];
+      const sigma = (2.6 + 0.16*Math.abs(s.pct)) * s.vol * betaFactor;
+      s.path = [];
+      for(let m=0; m<=horizon; m++){
+        const t = m/horizon;
+        const bridge = walk[m] - t*wT;        // ancla extremos: bridge(0)=bridge(T)=0
+        s.path.push({ m, pct: t*s.pct + sigma*bridge });
+      }
+      s.path[0].pct = 0;                       // hoy = 0%
+      s.path[horizon].pct = s.pct;             // mes 12 = objetivo exacto
+    });
+
+    const W=340, H=200, PAD_L=26, PAD_R=46, PAD_T=14, PAD_B=26;
+    const plotW = W - PAD_L - PAD_R, plotH = H - PAD_T - PAD_B;
+    const allPts = series.flatMap(s => s.path.map(p => p.pct)).concat(0);
+    let minPct = Math.min(...allPts), maxPct = Math.max(...allPts);
+    const margin = (maxPct - minPct) * 0.10 || 1;
+    minPct -= margin; maxPct += margin;
+    const x = m => PAD_L + (m/horizon) * plotW;
+    const y = pct => PAD_T + (maxPct - pct)/(maxPct - minPct || 1) * plotH;
+
+    const smoothLine = (pts) => {
+      if(pts.length < 2) return '';
+      let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+      for(let i=0; i<pts.length-1; i++){
+        const p0 = pts[i-1] || pts[i], p1 = pts[i], p2 = pts[i+1], p3 = pts[i+2] || p2;
+        const c1x = p1.x + (p2.x - p0.x)/6, c1y = p1.y + (p2.y - p0.y)/6;
+        const c2x = p2.x - (p3.x - p1.x)/6, c2y = p2.y - (p3.y - p1.y)/6;
+        d += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+      }
+      return d;
+    };
+
+    // grid vertical mensual + etiquetas de meses
+    let gridSvg = '';
+    for(let m=0; m<=horizon; m++){
+      gridSvg += `<line x1="${x(m).toFixed(1)}" y1="${PAD_T}" x2="${x(m).toFixed(1)}" y2="${PAD_T+plotH}" stroke="var(--panel-border)" stroke-width="${m%3===0?0.8:0.4}" opacity="${m%3===0?0.6:0.3}"/>`;
+      if(m%3===0) gridSvg += `<text x="${x(m).toFixed(1)}" y="${H-8}" text-anchor="middle" font-size="9" fill="var(--text-dim)" font-family="JetBrains Mono, monospace">${m===0?'hoy':m+'m'}</text>`;
+    }
+
+    const curves = series.map(s => {
+      const pts = s.path.map(p => ({ x:x(p.m), y:y(p.pct) }));
+      const dots = pts.map(p => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="1.6" fill="${s.color}"/>`).join('');
+      const end = pts[pts.length-1];
+      return `
+        <g class="proj-curve">
+          <title>${s.label}: ${fmtPct(s.pct,0)} a ${horizon} meses</title>
+          <path d="${smoothLine(pts)}" stroke="${s.color}" stroke-width="2.2" fill="none" stroke-linejoin="round" stroke-linecap="round"/>
+          ${dots}
+          <circle cx="${end.x.toFixed(1)}" cy="${end.y.toFixed(1)}" r="3" fill="${s.color}"/>
+          <text x="${(end.x+6).toFixed(1)}" y="${(end.y+3.5).toFixed(1)}" font-size="10" font-weight="700" fill="${s.color}" font-family="JetBrains Mono, monospace">${fmtPct(s.pct,0)}</text>
+        </g>`;
+    }).join('');
+
+    const legend = series.map(s =>
+      `<span class="item"><span class="swatch" style="background:${s.color}"></span>${s.label}</span>`
+    ).join('');
+
+    sections.push(`
+      <div class="panel">
+        <div class="proj-head">
+          <h3 style="margin:0;">Proyecci&oacute;n a ${horizon} meses</h3>
+          <div class="proj-legend">${legend}</div>
+        </div>
+        <div class="proj-svg-wrap">
+          <svg width="100%" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img"
+               aria-label="Proyecci&oacute;n a ${horizon} meses: bajista ${fmtPct(proj.bearish_pct,0)}, base ${fmtPct(proj.base_pct,0)}, alcista ${fmtPct(proj.bullish_pct,0)}">
+            <title>Proyecci&oacute;n ${horizon}m &mdash; alcista ${fmtPct(proj.bullish_pct,0)}, base ${fmtPct(proj.base_pct,0)}, bajista ${fmtPct(proj.bearish_pct,0)}</title>
+            ${gridSvg}
+            <line x1="${PAD_L}" y1="${y(0).toFixed(1)}" x2="${PAD_L+plotW}" y2="${y(0).toFixed(1)}" stroke="var(--text-dim)" stroke-width="1" stroke-dasharray="4 4" opacity="0.5"/>
+            <text x="${PAD_L-4}" y="${(y(0)+3).toFixed(1)}" text-anchor="end" font-size="9" fill="var(--text-dim)" font-family="JetBrains Mono, monospace">0%</text>
+            ${curves}
+          </svg>
+        </div>
+      </div>
+    `);
+
+    // kpi strip
+    sections.push(`
+      <div class="full kpi-grid">
+        <div class="kpi-card"><div class="value mono">${betaPonderado.toFixed(2)}</div><div class="label">Beta del portafolio</div></div>
+        <div class="kpi-card"><div class="value mono">${pctDefensivo.toFixed(0)}%</div><div class="label">Defensivo / Refugio</div></div>
+        <div class="kpi-card"><div class="value mono">${pctNucleo.toFixed(0)}%</div><div class="label">N&uacute;cleo indexado</div></div>
+        <div class="kpi-card"><div class="value mono">${pctVolatil.toFixed(0)}%</div><div class="label">Exposici&oacute;n vol&aacute;til</div></div>
+      </div>
+    `);
+
+    // 3 score cards
+    const vd = marketData.verdict;
+    sections.push(`
+      <div class="full score-grid">
+        ${dotRow(vd.valuation_dot, 'Valuaci&oacute;n')}
+        ${dotRow(vd.health_dot, 'Salud Financiera')}
+        ${dotRow(vd.growth_dot, 'Crecimiento')}
+      </div>
+    `);
+
+    sections.push('</div>'); // close .report
+
+    // distribution table
+    const volLabel = { high:'Alta', medium:'Media', low:'Baja' };
+    const tableRows = positions.map(p => {
+      const flags = [
+        p.defensive ? 'Defensivo' : null,
+        p.core_index ? 'N&uacute;cleo indexado' : null,
+        p.volatility_tag === 'high' ? 'Vol&aacute;til' : null,
+      ].filter(Boolean).map(f => `<span class="asset-flag">${f}</span>`).join('');
+      return `
+      <tr class="asset-row" tabindex="0" aria-expanded="false"
+          data-symbol="${esc(p.symbol)}" data-name="${esc(p.name)}"
+          data-amount="${p.amountUsd}" data-expect="${esc(p.expectation)}"
+          data-pes="${p.pesimista_pct}" data-con="${p.conservador_pct}" data-opt="${p.optimista_pct}">
+        <td class="mono">${esc(p.symbol)}</td>
+        <td>${esc(p.name)}</td>
+        <td class="mono">${fmtUSD(p.amountUsd)}</td>
+        <td><span class="pill ${oneOf(p.expectation,['positive','neutral','negative'],'neutral')}">${esc(p.expectation)}</span></td>
+        <td class="mono">${fmtPct(p.pesimista_pct,0)}</td>
+        <td class="mono">${fmtPct(p.conservador_pct,0)}</td>
+        <td class="mono">${fmtPct(p.optimista_pct,0)}</td>
+      </tr>
+      <tr class="asset-detail" hidden><td colspan="7">
+        <div class="ad-grid">
+          <div><span class="ad-k">Peso</span><span class="ad-v mono">${(p.weight*100).toFixed(1)}%</span></div>
+          <div><span class="ad-k">Sector</span><span class="ad-v">${esc(p.sector || '&mdash;')}</span></div>
+          <div><span class="ad-k">Beta</span><span class="ad-v mono">${(p.beta ?? 0).toFixed(2)}</span></div>
+          <div><span class="ad-k">Volatilidad</span><span class="ad-v">${esc(volLabel[p.volatility_tag] || p.volatility_tag || '&mdash;')}</span></div>
+          <div><span class="ad-k">Precio</span><span class="ad-v mono">${p.currency === 'CLP' ? '$'+Number(p.price).toLocaleString('es-CL')+' CLP' : fmtUSD(p.price)}</span></div>
+          <div><span class="ad-k">Unidades</span><span class="ad-v mono">${esc(p.shares)}</span></div>
+        </div>
+        ${flags ? `<div class="asset-flags">${flags}</div>` : ''}
+      </td></tr>
+    `;
+    }).join('');
+    // exposición por sector (donut)
+    const sectorPalette = ['var(--accent)','var(--green)','var(--amber)','#a78bfa','#22d3ee','var(--red)','#f472b6','#94a3b8'];
+    const sectorMap = {};
+    positions.forEach(p => {
+      const key = p.sector || 'Sin clasificar';
+      sectorMap[key] = (sectorMap[key] ?? 0) + p.amountUsd;
+    });
+    const sectors = Object.entries(sectorMap)
+      .map(([name, amount]) => ({ name, amount, frac: amount/totalUsd }))
+      .sort((a,b) => b.amount - a.amount)
+      .map((s, i) => ({ ...s, color: sectorPalette[i % sectorPalette.length] }));
+
+    const DR = 60, DSW = 26, dC = 2*Math.PI*45;  // viewBox 120, radio 45
+    let dOffset = 0;
+    const donutSegments = sectors.map(s => {
+      const len = s.frac * dC;
+      const seg = `<g class="donut-seg"><title>${esc(s.name)}: ${(s.frac*100).toFixed(0)}% (${fmtUSD(s.amount)})</title>
+        <circle cx="60" cy="60" r="45" fill="none" stroke="${s.color}" stroke-width="${DSW}"
+        stroke-dasharray="${len.toFixed(2)} ${(dC-len).toFixed(2)}" stroke-dashoffset="${(-dOffset).toFixed(2)}"
+        transform="rotate(-90 60 60)"/></g>`;
+      dOffset += len;
+      return seg;
+    }).join('');
+    const donutLegend = sectors.map(s => `
+      <div class="row">
+        <span class="swatch" style="background:${s.color}"></span>
+        <span class="name">${esc(s.name)}</span>
+        <span class="pct mono">${(s.frac*100).toFixed(0)}%</span>
+      </div>
+    `).join('');
+
+    // solapamiento entre símbolos (drivers compartidos)
+    const levelDot = { alto:'red', medio:'amber', bajo:'green' };
+    const levelLabel = { alto:'Solapamiento alto', medio:'Solapamiento medio', bajo:'Solapamiento bajo' };
+    const overlapRows = overlaps.map(o => `
+      <div class="ov-row">
+        <div class="ov-top">
+          ${dotSpan(levelDot[o.level] || 'amber', levelLabel[o.level] || 'Solapamiento')}
+          <span class="ov-driver">${esc(o.driver)}</span>
+          <span class="ov-weight mono">${(o.weight*100).toFixed(0)}%</span>
+        </div>
+        ${o.detail ? `<div class="ov-detail">${esc(o.detail)}</div>` : ''}
+        <div class="ov-syms">${o.present.map(t => `<span class="ov-chip mono">${esc(t)}</span>`).join('')}</div>
+      </div>
+    `).join('');
+    const overlapPanel = overlaps.length ? `
+      <div class="panel overlap-panel">
+        <h3>Solapamiento entre s&iacute;mbolos</h3>
+        <div class="ov-list">${overlapRows}</div>
+        <p class="ov-foot">Peso = % del portafolio expuesto a cada driver; los grupos se solapan entre s&iacute;.</p>
+      </div>
+    ` : '';
+
+    sections.push(`
+      <div class="section-title">An&aacute;lisis Profundo</div>
+      <div class="deep-grid">
+        <div class="panel table-scroll">
+          <table class="sortable">
+            <thead><tr>
+              <th data-sort="symbol" data-type="text">Ticker</th>
+              <th data-sort="name" data-type="text">Nombre</th>
+              <th data-sort="amount" data-type="num">Monto</th>
+              <th data-sort="expect" data-type="text">Expect.</th>
+              <th data-sort="pes" data-type="num">Pesim.</th>
+              <th data-sort="con" data-type="num">Conserv.</th>
+              <th data-sort="opt" data-type="num">Optim.</th>
+            </tr></thead>
+            <tbody>
+              ${tableRows}
+              <tr class="total-row"><td colspan="2">TOTAL</td><td class="mono">${fmtUSD(totalUsd)}</td><td colspan="4"></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="deep-right">
+          <div class="panel sector-panel">
+            <h3>Exposici&oacute;n por sector</h3>
+            <div class="sector-chart">
+              <svg class="donut" width="120" height="120" viewBox="0 0 120 120" role="img"
+                   aria-label="Exposici&oacute;n por sector: ${sectors.map(s => esc(s.name) + ' ' + (s.frac*100).toFixed(0) + '%').join(', ')}">
+                ${donutSegments}
+                <circle cx="60" cy="60" r="${(45-DSW/2-3).toFixed(1)}" fill="none"/>
+                <text x="60" y="57" text-anchor="middle" font-size="13" font-weight="700" fill="var(--text)">${sectors.length}</text>
+                <text x="60" y="71" text-anchor="middle" font-size="8" fill="var(--text-dim)">sectores</text>
+              </svg>
+              <div class="sector-legend">${donutLegend}</div>
+            </div>
+          </div>
+          ${overlapPanel}
+        </div>
+      </div>
+      ${missing.length ? `<p style="color:var(--red);font-size:12px;margin-top:8px;">Sin datos de mercado para: ${esc(missing.join(', '))}. Agr&eacute;galos a data/market-data.yaml.</p>` : ''}
+    `);
+
+    // catalysts vs risks
+    sections.push(`
+      <div class="panel cat-risk-grid" style="margin-top:16px;">
+        <div class="catalysts">
+          <h3>Catalizadores</h3>
+          <ul>${marketData.catalysts.map(c=>`<li>${esc(c)}</li>`).join('')}</ul>
+        </div>
+        <div class="risks">
+          <h3>Riesgos</h3>
+          <ul>${marketData.risks.map(r=>`<li>${esc(r)}</li>`).join('')}</ul>
+        </div>
+      </div>
+    `);
+
+    // black swans
+    sections.push(`
+      <h3 style="margin-top:24px;">Cisnes Negros</h3>
+      <div class="swan-grid">
+        ${marketData.black_swans.map(s => `
+          <div class="swan-card">
+            <div class="impact mono">${fmtPct(s.impact_pct,0)}</div>
+            <div class="scenario">${esc(s.scenario)}</div>
+          </div>
+        `).join('')}
+      </div>
+    `);
+
+    // recomendaciones de movimientos
+    const recs = marketData.recommendations || [];
+    if(recs.length){
+      const goalLabel = { growth:'Crecimiento', stability:'Estabilidad' };
+      const actionLabel = { acumular:'Acumular', reducir:'Reducir', rotar:'Rotar', mantener:'Mantener' };
+      const recCards = recs.map(rc => {
+        const goal = oneOf(rc.goal, ['growth','stability'], 'stability');
+        const tickers = Array.isArray(rc.tickers) ? rc.tickers.join(', ') : rc.tickers;
+        return `
+        <div class="rec-card ${goal}">
+          <div class="rec-tags">
+            <span class="rec-chip ${goal}">${esc(goalLabel[rc.goal] || rc.goal)}</span>
+            <span class="rec-action">${esc(actionLabel[rc.action] || rc.action || '')}</span>
+          </div>
+          <h4>${esc(rc.title)}</h4>
+          ${tickers ? `<div class="rec-tickers mono">${esc(tickers)}</div>` : ''}
+          <p>${esc(rc.rationale)}</p>
+        </div>`;
+      }).join('');
+      sections.push(`
+        <h3 style="margin-top:24px;">Recomendaciones de Movimientos</h3>
+        <p style="font-size:12px;color:var(--text-dim);margin:0 0 12px;">Movimientos sugeridos seg&uacute;n el an&aacute;lisis, seg&uacute;n busques crecimiento o estabilidad. No es asesor&iacute;a financiera.</p>
+        <div class="rec-grid">${recCards}</div>
+      `);
+    }
+
+    // verdict
+    sections.push(`
+      <div class="panel" style="margin-top:24px;">
+        <h3>Veredicto Final</h3>
+        <div class="verdict-bar"><div class="verdict-bar-fill" style="width:${(robustness/10*100).toFixed(0)}%"></div></div>
+        <p style="font-size:13px;line-height:1.5;color:var(--text-dim);">${esc(marketData.verdict.summary)}</p>
+        <div class="verdict-metrics">
+          <div class="metric"><div class="value mono">${betaPonderado.toFixed(2)}</div><div class="label">Beta</div></div>
+          <div class="metric"><div class="value mono">${riskIndex.toFixed(0)}</div><div class="label">&Iacute;ndice riesgo</div></div>
+          <div class="metric"><div class="value mono">${robustness.toFixed(1)}</div><div class="label">Robustez</div></div>
+        </div>
+      </div>
+    `);
+
+    sections.push(`
+      <p class="disclaimer">Generado a partir de data/portfolio.yaml y data/market-data.yaml el ${esc(marketData.generated_at)}.
+      Los precios y supuestos de mercado pueden ser de ejemplo (placeholder) &mdash; revisa data/market-data.yaml.
+      Este reporte es informativo y no constituye asesor&iacute;a financiera.</p>
+    `);
+
+    app.innerHTML = sections.join('\n');
+    attachTableInteractions(app.querySelector('table.sortable'));
+    } // fin render
+
+    // ---------- Interacciones de tabla (fila desplegable + orden) ----------
+    function attachTableInteractions(table){
+      if(!table) return;
+      const tbody = table.tBodies[0];
+      if(!tbody) return;
+
+      // toggle de fila de detalle
+      const toggle = (row) => {
+        const detail = row.nextElementSibling;
+        if(!detail || !detail.classList.contains('asset-detail')) return;
+        const open = detail.hasAttribute('hidden');
+        if(open){ detail.removeAttribute('hidden'); } else { detail.setAttribute('hidden',''); }
+        row.setAttribute('aria-expanded', String(open));
+        row.classList.toggle('open', open);
+      };
+      tbody.querySelectorAll('tr.asset-row').forEach(row => {
+        row.addEventListener('click', () => toggle(row));
+        row.addEventListener('keydown', (e) => {
+          if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); toggle(row); }
+        });
+      });
+
+      // ordenar por columna (mantiene cada fila con su detalle; TOTAL siempre al final)
+      table.querySelectorAll('th[data-sort]').forEach(th => {
+        th.addEventListener('click', () => {
+          const type = th.dataset.type;
+          const key = th.dataset.sort;
+          const asc = table.dataset.sortKey === key ? table.dataset.sortDir !== 'asc' : true;
+          table.dataset.sortKey = key;
+          table.dataset.sortDir = asc ? 'asc' : 'desc';
+
+          const totalRow = tbody.querySelector('tr.total-row');
+          const pairs = [];
+          tbody.querySelectorAll('tr.asset-row').forEach(row => {
+            pairs.push([row, row.nextElementSibling]);
+          });
+          pairs.sort(([a],[b]) => {
+            let va = a.dataset[key], vb = b.dataset[key];
+            if(type === 'num'){ va = parseFloat(va)||0; vb = parseFloat(vb)||0; return asc ? va-vb : vb-va; }
+            return asc ? String(va).localeCompare(String(vb)) : String(vb).localeCompare(String(va));
+          });
+          pairs.forEach(([row, detail]) => { tbody.appendChild(row); if(detail) tbody.appendChild(detail); });
+          if(totalRow) tbody.appendChild(totalRow);
+
+          table.querySelectorAll('th[data-sort]').forEach(h => h.removeAttribute('data-dir'));
+          th.setAttribute('data-dir', asc ? 'asc' : 'desc');
+        });
+      });
+    }
+
+    loadData().catch(showLoadError);
+  })();
+  </script>
+</body>
+</html>

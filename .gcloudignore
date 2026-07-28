@@ -1,0 +1,41 @@
+# Archivos que NO se suben al build de Cloud Run (`gcloud run deploy --source .`).
+# Sin este archivo, gcloud cae a .gitignore; lo hacemos explícito para que el
+# secreto local jamás se hornee en la imagen.
+
+# Git
+.git/
+.gitignore
+
+# Secretos / config local (la API key entra por Secret Manager, no por la imagen)
+config/config.yaml
+
+# Entornos virtuales de Python
+.venv*
+venv/
+env/
+
+# Caches y bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# IDE / tooling
+.vscode/
+.idea/
+.copilot/
+.copilot-instructions.md
+
+# OS metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+*.swp
+*.swo
+*~

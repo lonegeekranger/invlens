@@ -1,0 +1,21 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "instructions": ["CLAUDE.md", ".copilot-instructions.md"],
+  "permission": {
+    "edit": {
+      "*": "allow",
+      "config/config.yaml": "deny",
+      "data/market-data.yaml": "ask"
+    },
+    "bash": {
+      "*": "ask",
+      "python3 scripts/serve.py*": "allow",
+      "make *": "allow",
+      "curl *localhost*": "allow",
+      "git status*": "allow",
+      "git diff*": "allow",
+      "git log*": "allow",
+      "git show*": "allow"
+    }
+  }
+}

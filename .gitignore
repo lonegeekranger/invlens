@@ -1,0 +1,60 @@
+# Python virtual environments
+.venv*
+venv/
+env/
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Build/distribution artifacts
+build/
+dist/
+*.egg-info/
+
+# Jupyter notebooks
+.ipynb_checkpoints/
+
+# Secrets / config local
+config/config.yaml
+
+# Datos personales: tenencias reales y analisis generado
+data/portfolio.local.yaml
+data/market-data.yaml
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*.json
+*service-account*.json
+
+# IDE-specific files (but keep core configs)
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+!.vscode/launch.json
+
+# GitHub Copilot cache
+.copilot/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+*~
+
+# OS metadata
+Thumbs.db
+.idea/

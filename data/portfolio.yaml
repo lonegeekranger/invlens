@@ -1,0 +1,38 @@
+metadata:
+  last_updated: 2026-07-28
+  notes: >
+    Portafolio de ejemplo con datos ficticios. Para uso real, copia este
+    archivo a data/portfolio.local.yaml (gitignored) y coloca tus tenencias
+    ahi; serve.py le dara prioridad sobre este archivo.
+    Cripto no tiene pais asociado (country: null).
+
+assets:
+  - country: US
+    symbol: VTI
+    shares: 12.5
+    asset_class: equity_etf
+
+  - country: US
+    symbol: AAPL
+    shares: 3
+    asset_class: equity
+
+  - country: US
+    symbol: GLDM
+    shares: 8.25
+    asset_class: commodity_etf
+
+  - country: US
+    symbol: BND
+    shares: 10
+    asset_class: fixed_income_etf
+
+  - country: CL
+    symbol: CFISPETF
+    shares: 1500
+    asset_class: equity_etf
+
+  - country: null
+    symbol: ETH
+    shares: 0.35
+    asset_class: crypto

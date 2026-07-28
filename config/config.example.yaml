@@ -1,0 +1,24 @@
+# Copia este archivo a config/config.yaml y completa tu API key.
+# config/config.yaml está en .gitignore: la key nunca se commitea ni llega al navegador.
+
+# API key de Anthropic (https://console.anthropic.com/). Requerida para "Actualizar análisis".
+anthropic_api_key: ""
+
+# Challenge anti-abuso para "Actualizar análisis". Si tiene valor, el frontend
+# pide este texto en un modal antes de disparar el update. Vacío = sin challenge.
+# En Cloud Run se inyecta vía Secret Manager como env var UPDATE_CHALLENGE.
+update_challenge: ""
+
+# Modelo de Claude a usar. Por defecto el más capaz.
+model: claude-opus-4-8
+
+# Esfuerzo de razonamiento: low | medium | high | xhigh | max
+effort: high
+
+# Parámetros del reporte (se inyectan en el prompt de análisis).
+horizon_months: 12
+language: es
+accent_color: "#7c9cff"
+
+# Puerto del servidor local.
+port: 8000
